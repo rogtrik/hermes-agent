@@ -744,6 +744,19 @@ def _start_gateway_install_signal_handlers(loop, shutdown_signal_handler, restar
         logger.info("Skipping signal handlers (not running in main thread).")
 
 
+_STARTUP_MCP_DISCOVERY_TIMEOUT_S = 5.0
+
+
+def _startup_mcp_discovery_timeout_secs(runner=None) -> float:
+    from contextlib import suppress
+    cfg = getattr(runner, "config", None)
+    raw = getattr(cfg, "startup_mcp_discovery_timeout_s", None)
+    if raw is not None:
+        with suppress(TypeError, ValueError):
+            return max(0.0, float(raw))
+    return float(_STARTUP_MCP_DISCOVERY_TIMEOUT_S)
+
+
 async def _start_gateway_listener_and_runner(
     runner, _signal_initiated_shutdown: list, *, idle_exit: bool
 ) -> tuple[Optional[bool], Any, Optional[dict]]:
@@ -793,15 +806,30 @@ async def _start_gateway_listener_and_runner(
 async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) -> Optional[bool]:
     """MCP discovery, then ``runner.start()``. Returns the exit verdict when the process must end
     before running mode (start failed, clean exit, aborted startup); None to continue into cron."""
+    import asyncio
     from gateway.run import (_discover_gateway_mcp_tools, _resolve_gateway_exit_verdict,
                              _shutdown_gateway_health_export, _shutdown_mcp_servers_nonblocking)
-    # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
+    # discover_mcp_tools() can block up to 120s per profile when a remote MCP server is unreachable at boot;
+    # awaiting all profiles sequentially before runner.start() and publish_gateway_runtime_ready() leaves
+    # /api/status and /api/ws returning HTTP 503 (gateway_not_ready) for several minutes. Wait up to a
+    # bounded startup budget (5s default, same pattern as _await_startup_warmup) and let remaining
+    # background discovery finish asynchronously while the gateway opens READY.
     try:
-        # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
-        # configured MCP server is slow or unreachable.  discover_mcp_tools() uses a blocking 120s wait
-        # internally; calling it from the loop thread would freeze platform heartbeats (Discord shard,
-        # Telegram polling) until it returned. See #16856.
-        await _discover_gateway_mcp_tools(runner.config)
+        mcp_task = asyncio.ensure_future(_discover_gateway_mcp_tools(runner.config))
+        runner._startup_mcp_discovery_task = mcp_task
+        mcp_task.add_done_callback(
+            lambda done: None if done.cancelled() else logger.debug("Background MCP discovery settled: %s", done.exception())
+        )
+        timeout = _startup_mcp_discovery_timeout_secs(runner)
+        if timeout > 0:
+            done, _ = await asyncio.wait({mcp_task}, timeout=timeout)
+            if not done:
+                logger.info(
+                    "Startup MCP discovery still running after %.1fs; proceeding to runner.start() while background discovery finishes",
+                    timeout,
+                )
+            elif (exc := mcp_task.exception()) is not None:
+                logger.debug("MCP tool discovery failed (non-fatal): %s", exc)
     except Exception:
         logger.debug("MCP tool discovery failed (non-fatal)", exc_info=True)
 

@@ -363,3 +363,47 @@ def test_deregister_scope_kwarg_targets_overlay_and_keeps_plugin_confinement() -
     reg._caller_module = staticmethod(lambda: "hermes_plugins.p")
     with pytest.raises(PermissionError):
         reg.deregister("anything", scope="/home/p2")
+
+
+@pytest.mark.asyncio
+async def test_start_gateway_run_runner_bounds_slow_mcp_discovery_and_proceeds_to_runner_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from gateway import run_bootstrap
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(run_bootstrap, "_STARTUP_MCP_DISCOVERY_TIMEOUT_S", 0.01)
+    release_discovery = asyncio.Event()
+    discovery_finished = False
+    runner_started = False
+
+    async def slow_discover(_config: object) -> None:
+        nonlocal discovery_finished
+        await release_discovery.wait()
+        discovery_finished = True
+
+    monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", slow_discover)
+
+    class FakeRunner:
+        config = GatewayConfig(multiplex_profiles=True)
+        should_exit_cleanly = False
+        _running = True
+
+        async def start(self) -> bool:
+            nonlocal runner_started
+            runner_started = True
+            return True
+
+    runner = FakeRunner()
+    verdict = await run_bootstrap._start_gateway_run_runner(runner, [False])
+
+    assert verdict is None
+    assert runner_started is True
+    assert discovery_finished is False
+
+    release_discovery.set()
+    task = getattr(runner, "_startup_mcp_discovery_task", None)
+    assert task is not None
+    await task
+    assert discovery_finished is True
