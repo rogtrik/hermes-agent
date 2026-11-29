@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { connectionScopeSuffix } from './connection-scoped'
+import {
+  connectionScopedAtom,
+  connectionScopeSuffix,
+  isRescopingConnectionAtoms,
+  rescopeConnectionScopedStores
+} from './connection-scoped'
+import { Codecs } from './persisted'
+import { writeKey } from './storage'
 
 const remote = (profile: string, baseUrl = 'https://gw.example:8443') => ({
   baseUrl,
@@ -32,5 +39,36 @@ describe('connectionScopeSuffix', () => {
     expect(connectionScopeSuffix(remote('default', 'https://gw-a.example'), false)).not.toBe(
       connectionScopeSuffix(remote('default', 'https://gw-b.example'), false)
     )
+  })
+
+  it('adopts cross-window localStorage updates via window storage events with applying=true', () => {
+    const conn = remote('default', 'https://gw.example:8443')
+    rescopeConnectionScopedStores(conn)
+
+    const $pins = connectionScopedAtom('hermes.test.multiWindowPins', [] as string[], Codecs.stringArray, {
+      includeProfile: false
+    })
+    $pins.set(['old-pin'])
+
+    const observedRescopingFlags: boolean[] = []
+    const unsub = $pins.listen(() => {
+      observedRescopingFlags.push(isRescopingConnectionAtoms())
+    })
+
+    try {
+      const storageKey = `hermes.test.multiWindowPins${connectionScopeSuffix(conn, false)}`
+      writeKey(storageKey, JSON.stringify(['session-a', 'session-b', 'session-c']))
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: storageKey,
+          newValue: JSON.stringify(['session-a', 'session-b', 'session-c'])
+        })
+      )
+
+      expect($pins.get()).toEqual(['session-a', 'session-b', 'session-c'])
+      expect(observedRescopingFlags).toEqual([true])
+    } finally {
+      unsub()
+    }
   })
 })

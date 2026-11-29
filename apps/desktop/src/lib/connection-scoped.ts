@@ -86,6 +86,38 @@ let activeGatewaySuffix = ''
 
 const registry: ScopedEntry<any>[] = []
 const scopeListeners = new Set<() => void>()
+let storageListenerTarget: Window | null = null
+
+function ensureStorageListener(): void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return
+  }
+
+  if (storageListenerTarget === window) {
+    return
+  }
+
+  storageListenerTarget = window
+  window.addEventListener('storage', event => {
+    if (!event.key) {
+      return
+    }
+
+    for (const entry of registry) {
+      if (event.key !== entry.key + suffixFor(entry)) {
+        continue
+      }
+
+      entry.applying = true
+
+      try {
+        entry.$value.set(loadEntry(entry))
+      } finally {
+        entry.applying = false
+      }
+    }
+  })
+}
 
 function suffixFor(entry: Pick<ScopedEntry<unknown>, 'includeProfile'>): string {
   return connectionScopeSuffix(activeConnection, entry.includeProfile)
@@ -94,6 +126,11 @@ function suffixFor(entry: Pick<ScopedEntry<unknown>, 'includeProfile'>): string 
 /** The suffix for the connection the window is currently on. */
 export function activeConnectionScopeSuffix(): string {
   return activeSuffix
+}
+
+/** True while `rescopeConnectionScopedStores` is hydrating a connection's storage into its atoms. */
+export function isRescopingConnectionAtoms(): boolean {
+  return registry.some(entry => entry.applying)
 }
 
 /** Observe gateway-identity changes (fires BEFORE scoped atoms that
@@ -144,6 +181,7 @@ export function connectionScopedAtom<T>(
 
   entry.$value.set(loadEntry(entry))
   registry.push(entry)
+  ensureStorageListener()
 
   // Persist CHANGES only — same creation-emission and rescope suppression
   // rationale as persistentAtom: echoing a just-read value back out can
